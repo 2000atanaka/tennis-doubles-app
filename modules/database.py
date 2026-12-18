@@ -336,16 +336,22 @@ def delete_sessions(session_ids):
 
 def get_session_players(sid):
     data = _load_all_records()
-    player_ids = {_as_int(r.get("player_id")) for r in data["SessionPlayers"]
-                  if _as_int(r.get("session_id")) == int(sid)}
-    players = []
+    # SessionPlayersシートの行順を参加者の選択順として保持する。
+    ordered_ids = []
+    for row in data["SessionPlayers"]:
+        if _as_int(row.get("session_id")) == int(sid):
+            pid = _as_int(row.get("player_id"))
+            if pid not in ordered_ids:
+                ordered_ids.append(pid)
+    player_map = {}
     for row in data["Players"]:
-        item = {"id": _as_int(row.get("id")), "name": row.get("name", ""),
-                "gender": row.get("gender", "未設定"), "level": row.get("level", "中級"),
-                "rating": _as_int(row.get("rating"), 3), "active": _as_int(row.get("active"), 1)}
-        if item["id"] in player_ids:
-            players.append(item)
-    return sorted(players, key=lambda p: p["name"])
+        pid = _as_int(row.get("id"))
+        player_map[pid] = {
+            "id": pid, "name": row.get("name", ""),
+            "gender": row.get("gender", "未設定"), "level": row.get("level", "中級"),
+            "rating": _as_int(row.get("rating"), 3), "active": _as_int(row.get("active"), 1)
+        }
+    return [player_map[pid] for pid in ordered_ids if pid in player_map]
 
 
 def set_session_players(sid, player_ids):

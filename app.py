@@ -85,7 +85,11 @@ with tabs[0]:
                 else:
                     history = get_pair_history(sid)
                     stats = get_player_stats(sid)
-                    result = generate_round(roster, stats, history, court_count, balance_strength)
+                    use_selection_order = st.session_state.get(f"selection_order_priority_{sid}", False) and round_no == 1
+                    result = generate_round(
+                        roster, stats, history, court_count, balance_strength,
+                        prioritize_selection_order=use_selection_order
+                    )
                     save_round(sid, round_no, result["matches"], result["resting"])
                     st.success(f"第{round_no}ラウンドを作成しました。")
                     st.rerun()
@@ -173,13 +177,19 @@ with tabs[2]:
         slabel = st.selectbox("開催日", list(sid_options.keys()), key="roster_session")
         sid2 = sid_options[slabel]
         players = get_players(active_only=True)
-        current = {p["id"] for p in get_session_players(sid2)}
+        current = [p["id"] for p in get_session_players(sid2)]
         selected = st.multiselect("参加する人を選択", options=[p["id"] for p in players],
                                   default=list(current), format_func=lambda x: next((p["name"] for p in players if p["id"] == x), str(x)))
         st.caption(f"選択人数：{len(selected)}人")
+        order_key = f"selection_order_priority_{sid2}"
+        st.checkbox(
+            "選択した順番を第1ラウンドの出場優先順位にする",
+            key=order_key,
+            help="有効にすると、選択順の早い人から第1ラウンドに出場します。人数がコート定員を超える場合、選択順の遅い人が控えになります。第2ラウンド以降には適用されません。"
+        )
         if st.button("参加者を保存", type="primary"):
             set_session_players(sid2, selected)
-            st.success("本日の参加者を保存しました。")
+            st.success("本日の参加者と選択順を保存しました。")
             st.rerun()
 
 with tabs[3]:

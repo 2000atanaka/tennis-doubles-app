@@ -111,7 +111,7 @@ def _select_players(players, stats, required):
 
 
 def generate_round(players, stats, history, court_count=2,
-                   balance_strength=True):
+                   balance_strength=True, prioritize_selection_order=False):
     """
     過去の履歴を使ってペア・対戦相手の重複を抑えたラウンドを生成する。
     女性同士のペアは当日の履歴を通して強く回避する。
@@ -124,7 +124,13 @@ def generate_round(players, stats, history, court_count=2,
     if len({p["id"] for p in players}) != len(players):
         raise ValueError("参加者に重複があります。参加者一覧を確認してください。")
 
-    selected, resting = _select_players(players, stats, required)
+    if prioritize_selection_order:
+        # playersの並び順（参加者選択時の順番）を第1ラウンドの優先順位として扱う。
+        selected = players[:required]
+        resting = players[required:]
+    else:
+        selected, resting = _select_players(players, stats, required)
+
     gender_map = {p["id"]: p.get("gender") for p in players}
     partner_counts, opponent_counts, female_partner_counts = _history_counts(
         history, gender_map
