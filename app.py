@@ -1,6 +1,6 @@
 import streamlit as st
 import pandas as pd
-from modules.database import init_db, add_player, get_players, update_player, delete_player, create_session, get_sessions, get_session_players, set_session_players, get_matches, save_round, save_score, get_player_stats, get_pair_history, clear_session_matches, delete_sessions
+from modules.database import init_db, add_player, get_players, update_player, delete_player, create_session, get_sessions, get_session_players, set_session_players, get_matches, save_round, save_score, get_player_stats, get_pair_history, clear_session_matches, delete_sessions, get_current_roster_version, get_roster_for_round
 from modules.optimizer import generate_round
 
 st.set_page_config(page_title="テニス組み合わせ管理", page_icon="🎾", layout="wide")
@@ -67,7 +67,20 @@ with tabs[0]:
     sid = session_map.get(selected_label) if sessions and selected_label in session_map else None
     if sid:
         roster = get_session_players(sid)
-        st.write(f"参加者：**{len(roster)}人** ／ 標準コート数：**2面**")
+        # 各ラウンドを作成した時点の参加者番号を履歴から取得する。
+        player_name_by_id = {p["id"]: p["name"] for p in get_players(active_only=False)}
+
+        def display_player(player_id, number_map):
+            number = number_map.get(player_id)
+            name = player_name_by_id.get(player_id, "不明")
+            if number is None:
+                return name
+            circled_number = chr(9311 + number) if 1 <= number <= 20 else f"{number}."
+            return f"{circled_number}{name}"
+
+        current_roster_version = get_current_roster_version(sid)
+        version_label = f" ／ 参加者構成ID：**{current_roster_version['id']}**" if current_roster_version else ""
+        st.write(f"参加者：**{len(roster)}人** ／ 標準コート数：**2面**{version_label}")
         if len(roster) < 4:
             st.info("組み合わせを作るには、参加者を4人以上登録してください。「参加者選択」タブで本日の参加者を設定できます。")
         else:
@@ -90,7 +103,11 @@ with tabs[0]:
                         roster, stats, history, court_count, balance_strength,
                         prioritize_selection_order=use_selection_order
                     )
-                    save_round(sid, round_no, result["matches"], result["resting"])
+                    current_version = get_current_roster_version(sid)
+                    save_round(
+                        sid, round_no, result["matches"], result["resting"],
+                        roster_version_id=current_version["id"] if current_version else None,
+                    )
                     st.success(f"第{round_no}ラウンドを作成しました。")
                     st.rerun()
 
@@ -99,13 +116,21 @@ with tabs[0]:
                 for rn in sorted(set(m["round_number"] for m in rounds), reverse=True):
                     st.markdown(f"**第{rn}ラウンド**")
                     round_matches = [m for m in rounds if m["round_number"] == rn]
+                    historical_roster = get_roster_for_round(sid, rn)
+                    if historical_roster is not None:
+                        round_number_map = {p["id"]: p["selection_number"] for p in historical_roster}
+                    else:
+                        # 構成履歴を導入する前のラウンドは従来どおり現在名簿順で表示。
+                        round_number_map = {p["id"]: i for i, p in enumerate(roster, start=1)}
                     cols = st.columns(max(1, len(round_matches)))
                     for idx, match in enumerate(round_matches):
                         with cols[idx]:
                             st.markdown(f"**{match['court_number']}番コート**")
-                            st.markdown(f"🔵 {match['team_a']}")
+                            team_a_display = "・".join(display_player(match[key], round_number_map) for key in ("team_a_p1", "team_a_p2"))
+                            team_b_display = "・".join(display_player(match[key], round_number_map) for key in ("team_b_p1", "team_b_p2"))
+                            st.markdown(f"🔵 {team_a_display}")
                             st.markdown("🆚")
-                            st.markdown(f"🟠 {match['team_b']}")
+                            st.markdown(f"🟠 {team_b_display}")
                             if match["score_a"] is not None or match["score_b"] is not None:
                                 st.caption(f"結果：{match['score_a']} - {match['score_b']}")
                             with st.expander("スコア入力"):
@@ -181,6 +206,10 @@ with tabs[2]:
         selected = st.multiselect("参加する人を選択", options=[p["id"] for p in players],
                                   default=list(current), format_func=lambda x: next((p["name"] for p in players if p["id"] == x), str(x)))
         st.caption(f"選択人数：{len(selected)}人")
+        current_version = get_current_roster_version(sid2)
+        if current_version:
+            st.caption(f"現在の参加者構成ID：{current_version['id']}")
+        st.info("途中で帰宅した人のチェックを外して保存すると、残った参加者の番号は最初の番号のまま維持されます。新しく追加した参加者には、これまでに使った番号の次の番号を割り当てます。")
         order_key = f"selection_order_priority_{sid2}"
         st.checkbox(
             "選択した順番を第1ラウンドの出場優先順位にする",
@@ -189,7 +218,7 @@ with tabs[2]:
         )
         if st.button("参加者を保存", type="primary"):
             set_session_players(sid2, selected)
-            st.success("本日の参加者と選択順を保存しました。")
+            st.success("参加者構成を保存しました。既存参加者の選択番号は維持されています。")
             st.rerun()
 
 with tabs[3]:

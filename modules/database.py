@@ -33,6 +33,8 @@ SHEET_HEADERS = {
         "team_a_p1", "team_a_p2", "team_b_p1", "team_b_p2",
         "team_a", "team_b", "score_a", "score_b", "resting",
     ],
+    "RosterVersions": ["id", "session_id", "created_at", "player_ids", "selection_numbers"],
+    "RoundVersions": ["session_id", "round_number", "roster_version_id"],
 }
 
 T = TypeVar("T")
@@ -296,6 +298,13 @@ def delete_player(pid):
         sessions = all_data["SessionPlayers"]
         matches = all_data["Matches"]
         referenced = any(_as_int(r.get("player_id")) == pid for r in sessions)
+        for version_row in all_data.get("RosterVersions", []):
+            try:
+                if pid in [int(x) for x in json.loads(version_row.get("player_ids") or "[]")]:
+                    referenced = True
+                    break
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
         match_fields = ["team_a_p1", "team_a_p2", "team_b_p1", "team_b_p2"]
         referenced = referenced or any(any(_as_int(r.get(f)) == pid for f in match_fields) for r in matches)
         if referenced:
@@ -331,43 +340,138 @@ def delete_sessions(session_ids):
         _write_records("Sessions", [r for r in data["Sessions"] if _as_int(r.get("id")) not in targets])
         _write_records("SessionPlayers", [r for r in data["SessionPlayers"] if _as_int(r.get("session_id")) not in targets])
         _write_records("Matches", [r for r in data["Matches"] if _as_int(r.get("session_id")) not in targets])
+        _write_records("RosterVersions", [r for r in data["RosterVersions"] if _as_int(r.get("session_id")) not in targets])
+        _write_records("RoundVersions", [r for r in data["RoundVersions"] if _as_int(r.get("session_id")) not in targets])
         return len(targets)
+
+
+def _roster_version_rows(sid):
+    return [r for r in _records("RosterVersions")
+            if _as_int(r.get("session_id")) == int(sid)]
+
+
+def _decode_roster_version(row):
+    try:
+        player_ids = [int(x) for x in json.loads(row.get("player_ids") or "[]")]
+        raw_numbers = json.loads(row.get("selection_numbers") or "{}")
+        selection_numbers = {int(k): int(v) for k, v in raw_numbers.items()}
+    except (TypeError, ValueError, json.JSONDecodeError):
+        player_ids, selection_numbers = [], {}
+    return {"id": _as_int(row.get("id")), "session_id": _as_int(row.get("session_id")),
+            "player_ids": player_ids, "selection_numbers": selection_numbers}
+
+
+def get_current_roster_version(sid):
+    versions = [_decode_roster_version(r) for r in _roster_version_rows(sid)]
+    return max(versions, key=lambda v: v["id"] or 0) if versions else None
+
+
+def get_roster_version_for_round(sid, round_no):
+    links = [r for r in _records("RoundVersions")
+             if _as_int(r.get("session_id")) == int(sid)
+             and _as_int(r.get("round_number")) == int(round_no)]
+    if not links:
+        return None
+    version_id = _as_int(links[-1].get("roster_version_id"))
+    for row in _roster_version_rows(sid):
+        if _as_int(row.get("id")) == version_id:
+            return _decode_roster_version(row)
+    return None
 
 
 def get_session_players(sid):
     data = _load_all_records()
-    # SessionPlayersシートの行順を参加者の選択順として保持する。
-    ordered_ids = []
-    for row in data["SessionPlayers"]:
-        if _as_int(row.get("session_id")) == int(sid):
-            pid = _as_int(row.get("player_id"))
-            if pid not in ordered_ids:
-                ordered_ids.append(pid)
+    current_version = get_current_roster_version(sid)
+    if current_version:
+        ordered_ids = sorted(current_version["player_ids"],
+                             key=lambda pid: current_version["selection_numbers"].get(pid, 10**9))
+    else:
+        ordered_ids = []
+        for row in data["SessionPlayers"]:
+            if _as_int(row.get("session_id")) == int(sid):
+                pid = _as_int(row.get("player_id"))
+                if pid not in ordered_ids:
+                    ordered_ids.append(pid)
     player_map = {}
     for row in data["Players"]:
         pid = _as_int(row.get("id"))
-        player_map[pid] = {
-            "id": pid, "name": row.get("name", ""),
-            "gender": row.get("gender", "未設定"), "level": row.get("level", "中級"),
-            "rating": _as_int(row.get("rating"), 3), "active": _as_int(row.get("active"), 1)
-        }
+        player_map[pid] = {"id": pid, "name": row.get("name", ""),
+                           "gender": row.get("gender", "未設定"), "level": row.get("level", "中級"),
+                           "rating": _as_int(row.get("rating"), 3), "active": _as_int(row.get("active"), 1)}
     return [player_map[pid] for pid in ordered_ids if pid in player_map]
 
 
 def set_session_players(sid, player_ids):
+    """Save a roster revision; existing players retain their original selection numbers."""
     sid = int(sid)
-    selected_ids = list(dict.fromkeys(int(pid) for pid in player_ids))
+    requested_ids = list(dict.fromkeys(int(pid) for pid in player_ids))
     with _lock:
         data = _load_all_records()
-        sessions = {_as_int(r.get("id")) for r in data["Sessions"]}
-        if sid not in sessions:
+        if sid not in {_as_int(r.get("id")) for r in data["Sessions"]}:
             raise ValueError("対象のセッションが見つかりません。")
         valid_players = {_as_int(r.get("id")) for r in data["Players"]}
-        if set(selected_ids) - valid_players:
+        if set(requested_ids) - valid_players:
             raise ValueError("登録されていない参加者が選択されています。")
-        records = [r for r in data["SessionPlayers"] if _as_int(r.get("session_id")) != sid]
-        records.extend({"session_id": sid, "player_id": pid} for pid in selected_ids)
-        _write_records("SessionPlayers", records)
+        previous_ids = list(dict.fromkeys(
+            _as_int(r.get("player_id")) for r in data["SessionPlayers"]
+            if _as_int(r.get("session_id")) == sid
+        ))
+        previous_ids = [pid for pid in previous_ids if pid is not None]
+        current_version = get_current_roster_version(sid)
+        # 過去の構成履歴も確認し、一度付与した番号は退場後も再参加時も維持する。
+        number_map = {}
+        for version_row in _roster_version_rows(sid):
+            historical = _decode_roster_version(version_row)
+            for pid, number in historical["selection_numbers"].items():
+                number_map.setdefault(pid, number)
+        if number_map:
+            next_number = max(number_map.values(), default=0) + 1
+            for pid in requested_ids:
+                if pid not in number_map:
+                    number_map[pid] = next_number
+                    next_number += 1
+        else:
+            number_map = {pid: index for index, pid in enumerate(requested_ids, start=1)}
+
+        changed = set(requested_ids) != set(previous_ids) or not current_version
+        if changed:
+            version_records = _records("RosterVersions")
+            version_id = _next_id_from(version_records)
+            retained_numbers = {pid: number_map[pid] for pid in requested_ids}
+            ordered_ids = sorted(requested_ids, key=lambda pid: retained_numbers[pid])
+            version_records.append({
+                "id": version_id, "session_id": sid,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "player_ids": json.dumps(ordered_ids, ensure_ascii=False),
+                "selection_numbers": json.dumps({str(pid): retained_numbers[pid] for pid in ordered_ids}, ensure_ascii=False),
+            })
+            _write_records("RosterVersions", version_records)
+        else:
+            retained_numbers = {pid: number_map[pid] for pid in requested_ids}
+            ordered_ids = sorted(requested_ids, key=lambda pid: retained_numbers[pid])
+        session_records = [r for r in data["SessionPlayers"] if _as_int(r.get("session_id")) != sid]
+        session_records.extend({"session_id": sid, "player_id": pid} for pid in ordered_ids)
+        _write_records("SessionPlayers", session_records)
+
+
+def get_roster_for_round(sid, round_no):
+    version = get_roster_version_for_round(sid, round_no)
+    if version is None:
+        return None
+    data = _load_all_records()
+    player_map = {}
+    for row in data["Players"]:
+        pid = _as_int(row.get("id"))
+        player_map[pid] = {"id": pid, "name": row.get("name", ""),
+                           "gender": row.get("gender", "未設定"), "level": row.get("level", "中級"),
+                           "rating": _as_int(row.get("rating"), 3), "active": _as_int(row.get("active"), 1)}
+    roster = []
+    for pid in version["player_ids"]:
+        if pid in player_map:
+            player = dict(player_map[pid])
+            player["selection_number"] = version["selection_numbers"].get(pid)
+            roster.append(player)
+    return roster
 
 
 def get_matches(sid):
@@ -387,7 +491,7 @@ def get_matches(sid):
     return sorted(result, key=lambda m: (m["round_number"], m["court_number"]))
 
 
-def save_round(sid, round_no, matches, resting):
+def save_round(sid, round_no, matches, resting, roster_version_id=None):
     rest_names = ",".join(p["name"] for p in resting)
     with _lock:
         records = _records("Matches")
@@ -403,6 +507,15 @@ def save_round(sid, round_no, matches, resting):
             })
             next_id += 1
         _write_records("Matches", records)
+        if roster_version_id is not None:
+            links = _records("RoundVersions")
+            links = [r for r in links if not (
+                _as_int(r.get("session_id")) == int(sid)
+                and _as_int(r.get("round_number")) == int(round_no)
+            )]
+            links.append({"session_id": int(sid), "round_number": int(round_no),
+                          "roster_version_id": int(roster_version_id)})
+            _write_records("RoundVersions", links)
 
 
 def save_score(match_id, score_a, score_b):
@@ -424,8 +537,12 @@ def get_pair_history(sid):
 
 
 def get_player_stats(sid):
-    players = get_session_players(sid)
     matches = get_matches(sid)
+    all_players = {p["id"]: p for p in get_players(active_only=False)}
+    relevant_ids = {p["id"] for p in get_session_players(sid)}
+    for match in matches:
+        relevant_ids.update(match[key] for key in ("team_a_p1", "team_a_p2", "team_b_p1", "team_b_p2"))
+    players = [all_players[pid] for pid in relevant_ids if pid in all_players]
     result = []
     for player in players:
         played = wins = losses = 0

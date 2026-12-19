@@ -23,6 +23,8 @@
 | Sessions | 開催日・コート数 |
 | SessionPlayers | セッションごとの参加者 |
 | Matches | 組み合わせ・スコア・休憩者 |
+| RosterVersions | 参加者構成の履歴・参加者ごとの固定番号 |
+| RoundVersions | 各ラウンドで使用した参加者構成ID |
 
 ## Renderへのデプロイ
 
@@ -75,7 +77,10 @@ python .\migrate_sqlite_to_sheets.py .\data\tennis.db
 - 小規模なサークル利用を想定した構成です。複数インスタンスへのスケールや大量の同時更新には対応していません。
 - スプレッドシートの4シートの列名・列順を直接変更しないでください。
 - Google Sheets APIの利用制限に達した場合は、Google Cloud側のAPIクォータを確認してください。
-- セッション削除では、そのセッションに属するMatchesとSessionPlayersも削除します。参加者マスターは削除しません。
+- セッション削除では、そのセッションに属するMatches、SessionPlayers、RosterVersions、RoundVersionsも削除します。参加者マスターは削除しません。
+- 途中帰宅などで参加者を変更して保存すると、参加者構成IDを自動採番します。開催日セッションIDは維持され、変更前の試合履歴も残ります。
+- 参加者変更後も、最初に付けた選択番号は維持されます。新規参加者には、過去に使った番号の次の番号を付けます。帰宅者が再参加した場合も元の番号を維持します。
+- 各ラウンドは作成時点の参加者構成IDを記録するため、過去ラウンドは当時の番号で表示されます。
 - 女性同士のペアを可能な限り避ける最適化機能を維持しています（男女比などの条件によっては発生します）。
 
 ## 画面の使い方
@@ -91,7 +96,7 @@ python .\migrate_sqlite_to_sheets.py .\data\tennis.db
 
 この版では、Google Sheets APIの読み取り回数を抑えるため、次の対策を追加しています。
 
-- `Players` / `Sessions` / `SessionPlayers` / `Matches` のデータを `values.batchGet` で一括取得
+- 6シート（Players / Sessions / SessionPlayers / Matches / RosterVersions / RoundVersions）のデータを `values.batchGet` で一括取得
 - 取得結果をRenderインスタンス内で既定5秒間キャッシュ
 - データ更新後はキャッシュを破棄し、次の読み込みで最新データを取得
 - HTTP 429 / 500 / 502 / 503 / 504を指数バックオフで再試行
